@@ -14,6 +14,7 @@ from .box.mobile.mobile_sandbox import MobileSandbox, MobileSandboxAsync
 from .box.training_box.training_box import TrainingSandbox
 from .box.cloud.cloud_sandbox import CloudSandbox
 from .box.agentbay.agentbay_sandbox import AgentbaySandbox
+from .box.floo.floo_sandbox import FlooSandbox
 
 __all__ = [
     "BaseSandbox",
@@ -29,4 +30,5 @@ __all__ = [
     "TrainingSandbox",
     "CloudSandbox",
     "AgentbaySandbox",
+    "FlooSandbox",
 ]

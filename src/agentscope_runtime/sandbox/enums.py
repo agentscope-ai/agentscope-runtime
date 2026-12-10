@@ -70,6 +70,7 @@ class SandboxType(DynamicEnum):
     APPWORLD = "appworld"
     BFCL = "bfcl"
     AGENTBAY = "agentbay"
+    FLOO = "floo"
 
     # Async sandbox
     BASE_ASYNC = "base_async"
