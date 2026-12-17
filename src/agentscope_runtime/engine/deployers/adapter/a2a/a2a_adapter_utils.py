@@ -1,10 +1,14 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=unused-argument
+from urllib.parse import urlsplit
+
 from a2a.types import (
     Message as A2AMessage,
     Part,
     TextPart,
     FilePart,
+    FileWithBytes,
+    InvalidParamsError,
     DataPart,
     Artifact,
     TaskStatus,
@@ -14,12 +18,14 @@ from a2a.types import (
     TaskArtifactUpdateEvent,
     TaskQueryParams,
 )
+from a2a.utils.errors import ServerError
 
 from ....schemas.agent_schemas import (
     Message as AgentMessage,
     Content,
     TextContent,
     ImageContent,
+    FileContent,
     DataContent,
     AgentRequest,
     AgentResponse,
@@ -71,12 +77,40 @@ def a2a_part_to_agent_content(part: Part) -> Content:
     if isinstance(real_part, TextPart):
         return TextContent(text=real_part.text)
     elif isinstance(real_part, FilePart):
-        # Assume ImageContent is equivalent to file, adjust if needed
-        return ImageContent(image_url=real_part.file.uri)
+        return _file_to_agent_content(real_part)
     elif isinstance(real_part, DataPart):
         return DataContent(data=real_part.data)
     else:
         raise ValueError(f"Unknown part type: {type(real_part)}")
+
+
+def _file_to_agent_content(part: FilePart) -> Content:
+    file = part.file
+    mime_type = (file.mime_type or "").partition(";")[0].strip().lower()
+    if isinstance(file, FileWithBytes):
+        # The SDK already provides base64. Avoid encoding it twice.
+        mime_type = mime_type or "application/octet-stream"
+        url = f"data:{mime_type};base64,{file.bytes}"
+    else:
+        # Downstream formatters may interpret local paths as readable files.
+        url = file.uri
+        try:
+            parsed = urlsplit(url)
+            valid = parsed.scheme in ("http", "https") and bool(
+                parsed.hostname,
+            )
+        except ValueError:
+            valid = False
+        if not valid:
+            raise ServerError(
+                error=InvalidParamsError(
+                    message="File URI must be an absolute HTTP(S) URL",
+                ),
+            )
+
+    if mime_type.startswith("image/"):
+        return ImageContent(image_url=url)
+    return FileContent(file_url=url, filename=file.name)
 
 
 def a2a_sendparams_to_agent_request(
