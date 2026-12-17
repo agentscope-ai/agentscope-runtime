@@ -348,7 +348,9 @@ def message_to_agentscope_msg(
                             json_str = json.dumps(value, ensure_ascii=False)
                         except Exception:
                             json_str = str(value)
-                        msg_content.append(TextBlock(text=json_str))
+                        msg_content.append(
+                            TextBlock(type="text", text=json_str),
+                        )
 
             result["content"] = msg_content
         _msg = Msg(**result)
