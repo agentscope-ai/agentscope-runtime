@@ -5,7 +5,7 @@ import logging
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union, cast
 from uuid import uuid4
 
-from ag_ui.core import RunAgentInput
+from ag_ui.core import RunAgentInput, events as agui
 from ag_ui.core.events import (
     Event as AGUIEvent,
     EventType as AGUIEventType,
@@ -239,6 +239,8 @@ class AGUIAdapterUtils:
             AGUI_MESSAGE_STATUS,
         ] = defaultdict(lambda: AGUI_MESSAGE_STATUS.CREATED)
         self._message_id_to_agui_message_id_mapping = defaultdict(set[str])
+        # TextContent carries the parent ID but not its message type.
+        self._reasoning_status: dict[str, AGUI_MESSAGE_STATUS] = {}
 
     @property
     def run_finished_emitted(self) -> bool:
@@ -382,6 +384,15 @@ class AGUIAdapterUtils:
     ) -> List[AGUIEvent]:
         events: List[AGUIEvent] = []
         events.extend(self._ensure_run_started_event())
+        if message_event.type == MessageType.REASONING:
+            self._reasoning_status.setdefault(
+                message_event.id,
+                AGUI_MESSAGE_STATUS.CREATED,
+            )
+            if message_event.status == RunStatus.Completed:
+                events.extend(self._finish_reasoning(message_event.id))
+            return events
+
         # Process message completion status
         if message_event.status in {RunStatus.Completed}:
             agui_message_ids = self._message_id_to_agui_message_id_mapping[
@@ -410,6 +421,62 @@ class AGUIAdapterUtils:
                         agui_message_id
                     ] = AGUI_MESSAGE_STATUS.COMPLETED
 
+        return events
+
+    def _finish_reasoning(self, msg_id: str) -> List[AGUIEvent]:
+        status = self._reasoning_status[msg_id]
+        self._reasoning_status[msg_id] = AGUI_MESSAGE_STATUS.COMPLETED
+        if status != AGUI_MESSAGE_STATUS.IN_PROGRESS:
+            return []
+        if hasattr(agui, "ReasoningStartEvent"):
+            return [
+                agui.ReasoningMessageEndEvent(message_id=msg_id),
+                agui.ReasoningEndEvent(message_id=msg_id),
+            ]
+        return [agui.ThinkingTextMessageEndEvent(), agui.ThinkingEndEvent()]
+
+    def _convert_reasoning_content(
+        self,
+        content: TextContent,
+    ) -> List[AGUIEvent]:
+        msg_id = content.msg_id
+        status = self._reasoning_status[msg_id]
+        if status == AGUI_MESSAGE_STATUS.COMPLETED:
+            return []
+
+        # A final snapshot repeats the streamed deltas. Only emit its text
+        # when it is the sole content event for this message.
+        events: List[AGUIEvent] = []
+        if content.text and (
+            content.delta or status == AGUI_MESSAGE_STATUS.CREATED
+        ):
+            start = status == AGUI_MESSAGE_STATUS.CREATED
+            self._reasoning_status[msg_id] = AGUI_MESSAGE_STATUS.IN_PROGRESS
+            if hasattr(agui, "ReasoningStartEvent"):
+                if start:
+                    events.append(agui.ReasoningStartEvent(message_id=msg_id))
+                    events.append(
+                        agui.ReasoningMessageStartEvent(
+                            message_id=msg_id,
+                            role="reasoning",
+                        ),
+                    )
+                events.append(
+                    agui.ReasoningMessageContentEvent(
+                        message_id=msg_id,
+                        delta=content.text,
+                    ),
+                )
+            else:
+                # ag-ui-protocol 0.1.10 only has the THINKING_* events.
+                if start:
+                    events.append(agui.ThinkingStartEvent())
+                    events.append(agui.ThinkingTextMessageStartEvent())
+                events.append(
+                    agui.ThinkingTextMessageContentEvent(delta=content.text),
+                )
+        if not content.delta:
+            events.extend(self._finish_reasoning(msg_id))
         return events
 
     def _convert_response_event(
@@ -506,6 +573,13 @@ class AGUIAdapterUtils:
             )
 
         agui_msg_id = content.msg_id
+        if (
+            isinstance(content, TextContent)
+            and agui_msg_id in self._reasoning_status
+        ):
+            events.extend(self._convert_reasoning_content(content))
+            return events
+
         self._message_id_to_agui_message_id_mapping[content.msg_id].add(
             agui_msg_id,
         )

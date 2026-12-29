@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from ag_ui.core import RunAgentInput
+from ag_ui.core import EventType, RunAgentInput
 from ag_ui.core.types import (
     Context,
     UserMessage,
@@ -20,7 +20,10 @@ from agentscope_runtime.engine.helpers.agent_api_builder import ResponseBuilder
 from agentscope_runtime.engine.schemas.agent_schemas import (
     AgentRequest,
     AgentResponse,
+    Message,
+    MessageType,
     RunStatus,
+    TextContent,
 )
 
 
@@ -213,6 +216,54 @@ class TestAGUIEventStreaming:
 
 class TestAGUIAdapterConversion:
     """Test AGUIAdapter conversion methods."""
+
+    @pytest.mark.parametrize("finish_content", [True, False])
+    def test_reasoning_is_separate_from_answer(self, finish_content):
+        adapter = AGUIAdapterUtils()
+        convert = adapter.convert_agent_event_to_agui_events
+        reasoning = Message(type=MessageType.REASONING, role="assistant")
+        answer = Message(type=MessageType.MESSAGE, role="assistant")
+        events = convert(reasoning.in_progress())
+        for i, text in enumerate(["plan", "ning"]):
+            delta = reasoning.add_delta_content(
+                TextContent(text=text, delta=True, index=0 if i else None),
+            )
+            events.extend(convert(delta))
+        if finish_content:
+            events.extend(convert(reasoning.content[0].completed()))
+        events.extend(convert(reasoning.completed()))
+        events.extend(convert(answer.in_progress()))
+        events.extend(
+            convert(
+                answer.add_delta_content(TextContent(text="OK", delta=True)),
+            ),
+        )
+        events.extend(convert(answer.completed()))
+
+        if hasattr(EventType, "REASONING_START"):
+            group, message = "REASONING", "REASONING_MESSAGE"
+            assert events[2].role == "reasoning"
+            assert all(e.message_id == reasoning.id for e in events[1:7])
+        else:
+            group, message = "THINKING", "THINKING_TEXT_MESSAGE"
+        assert [e.type.value for e in events] == [
+            "RUN_STARTED",
+            f"{group}_START",
+            f"{message}_START",
+            f"{message}_CONTENT",
+            f"{message}_CONTENT",
+            f"{message}_END",
+            f"{group}_END",
+            "TEXT_MESSAGE_START",
+            "TEXT_MESSAGE_CONTENT",
+            "TEXT_MESSAGE_END",
+        ]
+        assert [e.delta for e in events if hasattr(e, "delta")] == [
+            "plan",
+            "ning",
+            "OK",
+        ]
+        assert all(e.message_id == answer.id for e in events[-3:])
 
     def test_convert_agui_request_passes_extra_fields(self):
         """Test that state, forwarded_props, parent_run_id, context
