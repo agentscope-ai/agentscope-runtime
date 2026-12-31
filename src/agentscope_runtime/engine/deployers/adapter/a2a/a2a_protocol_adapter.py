@@ -101,6 +101,9 @@ class AgentCardWithRuntimeConfig(BaseModel):
             (name, description, url, version, skills, etc.)
         host: Host address for A2A endpoints (default: auto-detected)
         port: Port for A2A endpoints (default: from PORT env var or 8080)
+        streaming: Enable incremental assistant output for message/stream.
+            Defaults to the agent card's streaming capability, or False.
+            message/send always returns the original single message.
         registry: List of A2A registry instances for service discovery
         task_timeout: Task completion timeout in seconds (default: 60)
         task_event_timeout: Task event timeout in seconds (default: 10)
@@ -111,6 +114,7 @@ class AgentCardWithRuntimeConfig(BaseModel):
     agent_card: Optional[Union[AgentCard, Dict[str, Any]]] = None
     host: Optional[str] = None
     port: int = PORT
+    streaming: Optional[bool] = None
     registry: Optional[Union[A2ARegistry, List[A2ARegistry]]] = None
     task_timeout: Optional[int] = DEFAULT_TASK_TIMEOUT
     task_event_timeout: Optional[int] = DEFAULT_TASK_EVENT_TIMEOUT
@@ -131,6 +135,29 @@ class AgentCardWithRuntimeConfig(BaseModel):
         arbitrary_types_allowed=True,
         extra="allow",
     )
+
+
+class _StreamingHandler(DefaultRequestHandler):
+    """Use a distinct executor for each RPC method.
+
+    The SDK passes the same type of RequestContext to both methods. Keep
+    streaming task operations on this handler, and delegate only unary
+    sends. No shared mode flag is toggled during concurrent requests.
+    """
+
+    def __init__(self, func: Callable):
+        store = InMemoryTaskStore()
+        super().__init__(
+            agent_executor=A2AExecutor(func=func, streaming=True),
+            task_store=store,
+        )
+        self._unary = DefaultRequestHandler(
+            agent_executor=A2AExecutor(func=func),
+            task_store=store,
+        )
+
+    async def on_message_send(self, params, context=None):
+        return await self._unary.on_message_send(params, context)
 
 
 class A2AFastAPIDefaultAdapter(ProtocolAdapter):
@@ -232,12 +259,15 @@ class A2AFastAPIDefaultAdapter(ProtocolAdapter):
             func: Agent execution function
             **kwargs: Additional arguments for registry registration
         """
-        request_handler = DefaultRequestHandler(
-            agent_executor=A2AExecutor(func=func),
-            task_store=InMemoryTaskStore(),
-        )
-
         agent_card = self.get_agent_card(app=app)
+        request_handler: DefaultRequestHandler
+        if agent_card.capabilities.streaming:
+            request_handler = _StreamingHandler(func)
+        else:
+            request_handler = DefaultRequestHandler(
+                agent_executor=A2AExecutor(func=func),
+                task_store=InMemoryTaskStore(),
+            )
 
         server = A2AFastAPIApplication(
             agent_card=agent_card,
@@ -437,14 +467,16 @@ class A2AFastAPIDefaultAdapter(ProtocolAdapter):
                 ),
             ],
         )
-        # Runtime-managed AgentCard fields: user values are ignored
-        if self._get_agent_card_field("capabilities") is not None:
-            logger.warning(
-                "[A2A] Ignoring user-provided AgentCard.capabilities; "
-                "runtime controls this field.",
-            )
+        # Only advertise capabilities implemented by this adapter.
+        streaming = self._a2a_config.streaming
+        if streaming is None:
+            caps = self._get_agent_card_field("capabilities")
+            if isinstance(caps, dict):
+                streaming = caps.get("streaming") is True
+            else:
+                streaming = getattr(caps, "streaming", False) is True
         card_kwargs["capabilities"] = AgentCapabilities(
-            streaming=False,
+            streaming=streaming,
             push_notifications=False,
             state_transition_history=False,
         )
